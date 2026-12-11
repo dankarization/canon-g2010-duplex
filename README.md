@@ -38,6 +38,8 @@ server** (CUPS), so the client just sends a normal job.
 * **A4 by default**, correct geometry (no right-edge clipping).
 * **Manual duplex orchestrated on the server**: fronts print immediately; a web
   page (`http://<server>:8099`) asks you to flip the stack, then prints backs.
+  The same page has an **Cancel job** button, so a pending two-sided job can be
+  dropped without touching the server.
 * **Zero client install**: clients print over IPP (`http://<server>:631/printers/G2010-series`)
   or raw JetDirect (`<server>:9100`).
 * **Safe defaults**: single-writer lock on the device, bounded jobs, `--dry-run`
@@ -89,6 +91,10 @@ and installs the sink (`canon-g2010-sink.service`) and confirm service
 2. For two-sided jobs, the fronts print first. The job then pauses.
 3. Open `http://<server>:8099`, flip the printed sheets, press **Print backs**.
 4. The backs print. Done.
+
+Changed your mind? Press **Cancel job** instead: the job is marked cancelled, its
+backs stream is deleted, and any matching CUPS job is cancelled. Cancelling needs
+the job's token, which only the page carries.
 
 ## Verify offline (no printer)
 
