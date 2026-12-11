@@ -57,45 +57,9 @@ def _jobs():
 
 
 def _deliver(rec, dry_dir):
-    # Variant A: backs are a CUPS raster; turn them into colour BJRaster3 with the
-    # stock Gutenprint filter (using the queue PPD), then deliver to the sink.
-    backs_ras = rec.get("backs_raster")
-    if backs_ras and os.path.exists(backs_ras):
-        sb = os.environ.get("CUPS_SERVERBIN", "/usr/lib/cups")
-        ppd = os.environ.get("PPD", "/usr/local/lib/canon-g2010/canon-g2010-color.ppd")
-        opts = ""
-        try:
-            import re
-            txt = open(ppd).read()
-            opts = " ".join(f"{k}={v.strip().strip(chr(34))}"
-                            for k, v in re.findall(r'^\*Default([A-Za-z0-9_]+):\s*(.+)$',
-                                                   txt, re.M))
-        except OSError:
-            pass
-        p = subprocess.run([f"{sb}/filter/rastertogutenprint.5.3",
-                            "duplex-backs", "cups", "backs", "1", opts, backs_ras],
-                           capture_output=True, timeout=1800)
-        if p.returncode:
-            raise RuntimeError(p.stderr.decode(errors="replace")[:300])
-        data = p.stdout
-        if dry_dir:
-            os.makedirs(dry_dir, exist_ok=True)
-            out = os.path.join(dry_dir, f"backs-{rec['jobid']}-{int(time.time())}.prn")
-            with open(out, "wb") as fh:
-                fh.write(data)
-            return f"dry-run wrote {len(data)} B -> {out}"
-        host = rec.get("sink_host", "127.0.0.1")
-        port = int(rec.get("sink_port", 9100))
-        with socket.create_connection((host, port), timeout=30) as s:
-            s.sendall(data)
-            try:
-                s.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            time.sleep(0.5)
-        return f"sent {len(data)} colour BJRaster3 B to sink {host}:{port}"
-    # Variant A alternate: backs are a PDF; submit them to the CUPS queue so the
-    # stock Gutenprint chain turns them into COLOUR BJRaster3 -> sink.
+    # Variant A: the backs are a PDF; submit them to the CUPS queue so the stock
+    # Gutenprint chain turns them into COLOUR BJRaster3 -> sink. The queue's
+    # split filter sees `canon-duplex-pass=backs` and passes them through.
     backs_pdf = rec.get("backs_pdf")
     prn = STATE_DIR / f"{rec['jobid']}.prn"
     if backs_pdf and os.path.exists(backs_pdf):
@@ -144,6 +108,9 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   background:#1a7f37;color:#fff;width:100%;cursor:pointer}}
  button:active{{background:#146c2e}} .done{{color:#1a7f37;font-weight:600}}
  .empty{{color:#57606a}} code{{background:#eef1f4;padding:2px 6px;border-radius:4px}}
+ button.danger{{background:#b62324;margin-top:8px;font-size:16px;padding:11px 18px}}
+ button.danger:active{{background:#8f1c1d}}
+ .cancelled{{color:#8f1c1d;font-weight:600}}
 </style></head><body><div class="wrap">
 <h1>Canon G2010 — ручная двусторонняя печать</h1>
 <p class="meta">Лицевые страницы напечатаны. <b>Переверни листы</b> в лотке и нажми
@@ -165,10 +132,16 @@ def _render():
             f'Лицевые: {j.get("fronts_pages")} → Обратные: {j.get("backs_pages")}</div>'
             f'<form method="post" action="/confirm/{html.escape(str(j["jobid"]))}">'
             f'<input type="hidden" name="token" value="{html.escape(j["token"])}">'
-            f'<button type="submit">Перевернул — Печатать обратные</button></form></div>')
+            f'<button type="submit">Перевернул — Печатать обратные</button></form>'
+            f'<form method="post" action="/cancel/{html.escape(str(j["jobid"]))}">'
+            f'<input type="hidden" name="token" value="{html.escape(j["token"])}">'
+            f'<button type="submit" class="danger">Отменить задание</button></form></div>')
+    cancelled = [j for j in jobs if j.get("state") == "cancelled"]
     for j in done[-5:]:
         parts.append(f'<div class="job done">✅ Задание <code>{html.escape(str(j["jobid"]))}</code> завершено.</div>')
-    if not pending and not done:
+    for j in cancelled[-5:]:
+        parts.append(f'<div class="job cancelled">✕ Задание <code>{html.escape(str(j["jobid"]))}</code> отменено.</div>')
+    if not pending and not done and not cancelled:
         parts.append('<div class="job empty">Нет заданий, ожидающих подтверждения.</div>')
     return PAGE.format(body="\n".join(parts))
 
@@ -194,7 +167,45 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"jobs": _jobs()}), "application/json")
         return self._send(200, _render())
 
+    def _read_token(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        body = self.rfile.read(length).decode(errors="replace") if length else ""
+        for pair in body.split("&"):
+            if pair.startswith("token="):
+                return pair.split("=", 1)[1]
+        return ""
+
+    def _cancel(self):
+        """Cancel a pending duplex job: mark it cancelled, drop its backs, and
+        cancel any matching CUPS jobs. Safe/idempotent."""
+        jobid = self.path.split("/cancel/", 1)[1].split("?", 1)[0]
+        token = self._read_token()
+        jf = STATE_DIR / f"{jobid}.json"
+        if not jf.exists():
+            return self._send(404, _render())
+        rec = json.loads(jf.read_text())
+        if rec.get("token") != token:
+            return self._send(403, "<h1>403</h1><p>Неверный токен.</p>")
+        if rec.get("state") == "done":
+            return self._send(409, "<h1>409</h1><p>Задание уже напечатано.</p>")
+        prn = STATE_DIR / f"{jobid}.prn"
+        try:
+            if prn.exists():
+                prn.unlink()
+        except OSError as e:
+            sys.stderr.write(f"[duplexd] cancel {jobid}: cannot drop backs ({e})\n")
+        cu = subprocess.run(["cancel", "-a", rec.get("queue", "G2010-series")],
+                            capture_output=True, timeout=60)
+        rec["state"] = "cancelled"
+        rec["cancelled_at"] = time.time()
+        rec["cancel_cups_rc"] = cu.returncode
+        jf.write_text(json.dumps(rec, indent=2))
+        sys.stderr.write(f"[duplexd] cancelled {jobid} (cups rc={cu.returncode})\n")
+        return self._send(200, _render())
+
     def do_POST(self):
+        if self.path.startswith("/cancel/"):
+            return self._cancel()
         if not self.path.startswith("/confirm/"):
             return self._send(404, "not found", "text/plain")
         jobid = self.path.split("/confirm/", 1)[1].split("?", 1)[0]
