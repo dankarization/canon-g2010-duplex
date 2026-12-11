@@ -15,7 +15,7 @@ Behaviour
   `Duplex` option): split the document into FRONTS (odd pages) and BACKS (even
   pages, padded with one blank page if the count is odd). Emit ONLY the fronts
   now, and register the backs with the confirm daemon (`canon-g2010-duplexd`).
-  The human opens http://<<server>>:8099, flips the stack, presses Continue, and
+  The human opens http://<vm101>:8099, flips the stack, presses Continue, and
   the daemon prints the backs.
 
 Why the filter does not block waiting: a CUPS filter cannot hold its output pipe
@@ -85,6 +85,7 @@ def _duplex_requested(opts: str) -> bool:
 
 def _merge_pdf(pdf_a: pathlib.Path, pdf_b: pathlib.Path, out: pathlib.Path) -> pathlib.Path:
     p = subprocess.run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+                        "-dAutoRotatePages=/None",
                         f"-sOutputFile={out}", str(pdf_a), str(pdf_b)],
                        capture_output=True, timeout=300)
     if p.returncode:
@@ -101,6 +102,36 @@ def _blank_pdf(tmpdir: pathlib.Path) -> pathlib.Path:
     if p.returncode:
         raise RuntimeError(p.stderr.decode(errors="replace"))
     return out
+
+
+def _normalize_a4(pdf: pathlib.Path, tmpdir: pathlib.Path) -> pathlib.Path:
+    """Bake every page into a portrait A4 page: scale to fit and rotate
+    landscape pages 90 degrees so nothing is cropped by the fixed A4 renderer.
+
+    The colour chain calls pdftoraster with a hard-coded `media=A4`, which
+    ignores the job orientation; a landscape page then renders as a portrait
+    A4 crop (right side cut off). Ghostscript bakes the rotation into the page
+    content here, so both the colour and the mono paths get correct pages.
+
+    Portrait A4 pages are left untouched (fit scale is 1.0).
+    """
+    if os.environ.get("CANON_G2010_NO_FIT", "").lower() in ("1", "true"):
+        return pdf
+    out = tmpdir / "fitted.pdf"
+    try:
+        r = subprocess.run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+                            "-dFIXEDMEDIA", "-sPAPERSIZE=a4", "-dPDFFitPage",
+                            "-dAutoRotatePages=/None",
+                            "-sOutputFile=%s" % out, str(pdf)],
+                           capture_output=True, timeout=1800)
+        if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
+            return out
+        print("canon-g2010-duplex: A4 normalisation failed rc=%d, using original"
+              % r.returncode, file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print("canon-g2010-duplex: A4 normalisation error (%s), using original" % e,
+              file=sys.stderr)
+    return pdf
 
 
 def _render_color(pdf, pages, tmpdir, gp_ppd, opts, height, width, gen):
@@ -125,11 +156,13 @@ def _render_color(pdf, pages, tmpdir, gp_ppd, opts, height, width, gen):
             for p in pages:
                 pp = tmpdir / ("pp%d.pdf" % p)
                 subprocess.run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+                                "-dAutoRotatePages=/None",
                                 "-dFirstPage=%d" % p, "-dLastPage=%d" % p,
                                 "-sOutputFile=%s" % pp, str(pdf)],
                                check=True, capture_output=True, timeout=300)
                 parts.append(str(pp))
             subprocess.run(["gs", "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite",
+                            "-dAutoRotatePages=/None",
                             "-sOutputFile=%s" % subset, *parts],
                            check=True, capture_output=True, timeout=300)
         env = dict(os.environ, PPD=str(gp_ppd), CUPS_SERVERBIN="/usr/lib/cups")
@@ -226,6 +259,7 @@ def main() -> int:
 
     try:
         pdf = gen._to_pdf(src)
+        pdf = _normalize_a4(pdf, tmpdir)
         n = max(1, gen._page_count(pdf))
 
         if not duplex:
